@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <BLEDevice.h>
 
-// Prazan string "" = trazi bilo koji uredjaj cije ime pocinje sa NAME_PREFIX
 static const char *TARGET_MAC  = "be:16:85:00:62:25";
 static const char *NAME_PREFIX = "MELK-";
 
@@ -9,8 +8,8 @@ static BLEUUID SERVICE_UUID((uint16_t)0xFFF0);
 static BLEUUID CHAR_UUID((uint16_t)0xFFF3);
 
 static const int ADC_PIN = 34;
-static const uint32_t ADC_WINDOW_MS = 200;  // jedno merenje = prosek preko ovog prozora
-static const int CONFIRM_READINGS = 2;      // isti opseg toliko merenja zaredom pre promene boje
+static const uint32_t ADC_WINDOW_MS = 200; 
+static const int CONFIRM_READINGS = 2;     
 
 struct ColorRange {
   uint32_t minMv, maxMv;
@@ -18,9 +17,9 @@ struct ColorRange {
 };
 
 static const ColorRange COLORS[] = {
-  {380, 470, 0xFF, 0x00, 0x00},  // crveno
-  {580, 670, 0xCD, 0xCD, 0xCD},  // belo (ista vrednost kao u aplikaciji)
-  {720, 800, 0x00, 0xFF, 0x00},  // zeleno
+  {380, 470, 0xFF, 0x00, 0x00},  // red
+  {580, 670, 0xCD, 0xCD, 0xCD},  // white (settings as in the app)
+  {720, 800, 0x00, 0xFF, 0x00},  // green
 };
 static const int NO_COLOR = -1;
 
@@ -29,8 +28,8 @@ static BLEClient *client = nullptr;
 static BLERemoteCharacteristic *ledChar = nullptr;
 static volatile bool connected = false;
 
-static int sentColor = NO_COLOR;  // poslednja boja poslata kontroleru
-static int candidate = NO_COLOR;  // opseg iz poslednjeg merenja
+static int sentColor = NO_COLOR; 
+static int candidate = NO_COLOR;
 static int stableCount = 0;
 
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
@@ -88,11 +87,11 @@ static int colorForMillivolts(uint32_t mv) {
 
 static void writeColor(const ColorRange &c) {
   uint8_t pkt[9] = {0x7E, 0x07, 0x05, 0x03, c.r, c.g, c.b, 0x10, 0xEF};
-  ledChar->writeValue(pkt, sizeof(pkt), false);  // write without response, kao aplikacija
+  ledChar->writeValue(pkt, sizeof(pkt), false);  // write without response
 }
 
 void setup() {
-  analogSetPinAttenuation(ADC_PIN, ADC_11db);  // ista podesavanja kao kad su mereni pragovi
+  analogSetPinAttenuation(ADC_PIN, ADC_11db);  
 
   BLEDevice::init("");
   BLEScan *scan = BLEDevice::getScan();
@@ -104,16 +103,14 @@ void setup() {
 
 void loop() {
   if (!connected) {
-    sentColor = NO_COLOR;  // posle ponovnog povezivanja boja se salje iznova
+    sentColor = NO_COLOR; 
     if (!foundDevice) {
-      // Blokira najvise 5 s, prekida se cim se uredjaj pronadje
       BLEDevice::getScan()->start(5, false);
       BLEDevice::getScan()->clearResults();
     }
     if (foundDevice) {
       BLEAdvertisedDevice *dev = foundDevice;
       connectToDevice(dev);
-      // Posle prekida/neuspeha uvek ponovo skeniraj pre povezivanja
       foundDevice = nullptr;
       delete dev;
       if (!connected) delay(1000);
