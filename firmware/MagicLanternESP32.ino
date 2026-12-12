@@ -129,5 +129,5 @@ void loop() {
     sentColor = candidate;
   }
 
-  delay(1);  // kratko prepusti CPU ostalim taskovima (watchdog)
+  delay(1);  // allow CPU to deal with other tasks (watchdog)
 }
