@@ -40,7 +40,23 @@ The aftermarket controller is normally operated using the Magic Lantern mobile a
 
 This analysis was used to identify the BLE communication needed by the ESP32. Exact service/characteristic identifiers, packet layout, and command bytes will be documented alongside the firmware and protocol captures.
 
-## Hardware
+## Hardware and wiring compatibility
+
+This implementation was developed for the **2017 Giulia with the DNA switch configuration used in this project**. It relies on the analog output available on pin 5 of that switch connector. It is not a universal Giulia retrofit: later Giulia versions use a different DNA switch configuration, so this wiring and signal-detection method should not be assumed to work on them.
+
+The two signal connections used by this project are:
+
+```text
+2017 Giulia DNA switch                 ESP32
+┌─────────────────────┐               ┌─────────────┐
+│ Pin 5 (analog)      ├──────────────►│ GPIO34 (ADC)│
+│ Ground              ├──────────────►│ GND         │
+└─────────────────────┘               └─────────────┘
+
+ESP32 USB input  ◄──── Vehicle USB output (power)
+```
+
+The DNA switch ground and ESP32 ground are connected together to provide a common reference for the analog measurement. See [hardware wiring notes](docs/hardware.md).
 
 - ESP32 development board
 - Aftermarket ambient-lighting kit with its master controller
@@ -64,6 +80,7 @@ Firmware, photographs, and sanitized protocol captures will be added as they are
 ## Notes and limitations
 
 - The analog voltage figures above are approximate measurements, not universal calibration values for every vehicle or ESP32 board.
+- Compatibility is limited to the 2017 DNA switch configuration described above; later switch configurations are different and are not supported by this documented wiring.
 - ESP32 ADC readings and thresholds depend on the board and its analog-input characteristics; use the values validated for the actual installation.
 - BLE identifiers and command payloads should be taken from the captured traffic and the working firmware, not guessed.
 - Do not connect an automotive signal directly to an ESP32 input unless its voltage range and electrical compatibility have been checked. The ESP32 input is not automotive 12 V tolerant.
