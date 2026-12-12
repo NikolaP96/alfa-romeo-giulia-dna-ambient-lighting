@@ -1,6 +1,8 @@
 # DNA signal detection
 
-The project uses the analog signal on pin 5 of the Giulia DNA switch connector. The ESP32 reads this signal through GPIO34.
+The project uses the analog signal on pin 5 of the DNA switch connector found in the 2017 Giulia configuration used for development. The ESP32 reads this signal through GPIO34. The DNA switch ground is connected to ESP32 GND so both devices share a common reference.
+
+**Compatibility limitation:** this method is specific to that DNA switch configuration. Later Giulia versions use a different switch configuration, and this pin-5 analog method should not be assumed to work on those vehicles.
 
 ## Approximate multimeter readings
 
