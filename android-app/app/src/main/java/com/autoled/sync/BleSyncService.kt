@@ -35,7 +35,6 @@ data class SunTimes(val sunriseMin: Int, val sunsetMin: Int) {
 }
 
 object SolarCalculator {
-    // Offline NOAA sunrise/sunset calculation in local minutes from midnight (0..1439)
     fun calculateToday(latitude: Double, longitude: Double): SunTimes {
         val cal = Calendar.getInstance()
         val dayOfYear = cal.get(Calendar.DAY_OF_YEAR)
@@ -83,7 +82,14 @@ data class EspStatus(
     val welcomeSweep: Boolean = true,
     val autoSun: Boolean = true,
     val otaActive: Boolean = false,
-    val activeBrightnessPct: Int = 100
+    val activeBrightnessPct: Int = 100,
+    val welcomeEffectId: Int = 1,
+    val welcomeGroup: Int = 0x03,
+    val welcomeSpeed: Int = 75,
+    val welcomeDurTenths: Int = 30,
+    val aModeR: Int = 0x96,
+    val aModeG: Int = 0xFF,
+    val aModeB: Int = 0x06
 )
 
 @SuppressLint("MissingPermission")
@@ -128,7 +134,6 @@ class BleSyncService : Service() {
     private var statusChar: BluetoothGattCharacteristic? = null
     private var isScanning = false
 
-    // Serialized BLE GATT queue using Kotlin stdlib ArrayDeque
     private val gattQueue = kotlin.collections.ArrayDeque<() -> Boolean>()
     private var gattBusy = false
     private val gattTimeoutRunnable = Runnable {
@@ -136,7 +141,6 @@ class BleSyncService : Service() {
         drainGattQueue()
     }
 
-    // Call-state listener state
     private var callListenerRegistered = false
     private var api31Callback: Any? = null
     private var legacyCallListener: PhoneStateListener? = null
@@ -228,7 +232,6 @@ class BleSyncService : Service() {
         }
     }
 
-    // --- Incoming Call State Detection ---
     fun registerCallStateListenerIfPermitted() {
         if (callListenerRegistered) return
         if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
@@ -304,7 +307,6 @@ class BleSyncService : Service() {
         }
     }
 
-    // --- BLE Scanning & Auto-Connect ---
     fun resetPairingAndScan() {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().remove(KEY_MAC).apply()
         clearGattQueue()
@@ -368,7 +370,6 @@ class BleSyncService : Service() {
         }
     }
 
-    // --- Serialized GATT Queue ---
     private fun enqueueGattOp(op: () -> Boolean) {
         mainHandler.post {
             gattQueue.addLast(op)
@@ -442,6 +443,7 @@ class BleSyncService : Service() {
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             completeGattOp()
         }
+
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 parseStatusBytes(characteristic.value)
@@ -455,6 +457,7 @@ class BleSyncService : Service() {
             }
             completeGattOp()
         }
+
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             parseStatusBytes(characteristic.value)
         }
@@ -520,6 +523,14 @@ class BleSyncService : Service() {
         val ota = (flags and 0x04) != 0
         val melk = (flags and 0x08) != 0
 
+        val wEffect = if (data.size >= 17) (data[10].toInt() and 0xFF) else currentStatus.welcomeEffectId
+        val wGroup = if (data.size >= 17) (data[11].toInt() and 0xFF) else currentStatus.welcomeGroup
+        val wSpeed = if (data.size >= 17) (data[12].toInt() and 0xFF) else currentStatus.welcomeSpeed
+        val wDur = if (data.size >= 17) (data[13].toInt() and 0xFF) else currentStatus.welcomeDurTenths
+        val aR = if (data.size >= 17) (data[14].toInt() and 0xFF) else currentStatus.aModeR
+        val aG = if (data.size >= 17) (data[15].toInt() and 0xFF) else currentStatus.aModeG
+        val aB = if (data.size >= 17) (data[16].toInt() and 0xFF) else currentStatus.aModeB
+
         val timeStr = String.format("%02d:%02d", h, m)
         val melkStr = if (melk) "MELK Linked" else "Searching MELK..."
         publishStatus(
@@ -536,18 +547,24 @@ class BleSyncService : Service() {
                 welcomeSweep = welcome,
                 autoSun = autoSun,
                 otaActive = ota,
-                activeBrightnessPct = activeBr
+                activeBrightnessPct = activeBr,
+                welcomeEffectId = wEffect,
+                welcomeGroup = wGroup,
+                welcomeSpeed = wSpeed,
+                welcomeDurTenths = wDur,
+                aModeR = aR,
+                aModeG = aG,
+                aModeB = aB
             )
         )
     }
 
-    // --- Public Commands ---
     fun syncCurrentTime() {
         val cal = Calendar.getInstance()
         val h = cal.get(Calendar.HOUR_OF_DAY)
         val m = cal.get(Calendar.MINUTE)
         val s = cal.get(Calendar.SECOND)
-        writeCommand(byteArrayOf(0x01, h.toByte(), m.toByte(), s.toByte()), readStatusAfter = false)
+        writeCommand(byteArrayOf(0x01.toByte(), h.toByte(), m.toByte(), s.toByte()), readStatusAfter = false)
     }
 
     private fun pushAutoSunScheduleIfEnabled() {
@@ -577,7 +594,7 @@ class BleSyncService : Service() {
         autoSun: Boolean
     ) {
         val s = startMin.coerceIn(0, 1439)
-        val e = endMin.coerceIn(0, 1440 - 1)
+        val e = endMin.coerceIn(0, 1439)
         val r = reductionPct.coerceIn(0, 85)
         var flags = 0
         if (welcomeSweep) flags = flags or FLAG_WELCOME_SWEEP
@@ -590,7 +607,7 @@ class BleSyncService : Service() {
             .apply()
 
         val pkt = byteArrayOf(
-            0x02,
+            0x02.toByte(),
             ((s shr 8) and 0xFF).toByte(),
             (s and 0xFF).toByte(),
             ((e shr 8) and 0xFF).toByte(),
@@ -606,6 +623,44 @@ class BleSyncService : Service() {
     }
 
     fun triggerCallPulse(pulses: Int = 2) {
-        writeCommand(byteArrayOf(0x04, pulses.coerceIn(0, 5).toByte()), readStatusAfter = false)
+        writeCommand(byteArrayOf(0x04.toByte(), pulses.coerceIn(0, 5).toByte()), readStatusAfter = false)
+    }
+
+    fun sendWelcomeAnimConfig(
+        effectId: Int,
+        groupByte: Int,
+        speedPct: Int,
+        durTenths: Int,
+        action: Int
+    ) {
+        val eid = effectId.coerceIn(0, 255)
+        val grp = groupByte.coerceIn(0, 255)
+        val spd = speedPct.coerceIn(1, 100)
+        val dur = durTenths.coerceIn(10, 100)
+        val act = action.coerceIn(0, 2)
+        val pkt = byteArrayOf(
+            0x05.toByte(),
+            eid.toByte(),
+            grp.toByte(),
+            spd.toByte(),
+            dur.toByte(),
+            act.toByte()
+        )
+        writeCommand(pkt, readStatusAfter = (act != 0))
+    }
+
+    fun sendAModeColor(r: Int, g: Int, b: Int, saveToFlash: Boolean) {
+        val rc = r.coerceIn(0, 255)
+        val gc = g.coerceIn(0, 255)
+        val bc = b.coerceIn(0, 255)
+        val act = if (saveToFlash) 1 else 0
+        val pkt = byteArrayOf(
+            0x06.toByte(),
+            rc.toByte(),
+            gc.toByte(),
+            bc.toByte(),
+            act.toByte()
+        )
+        writeCommand(pkt, readStatusAfter = saveToFlash)
     }
 }

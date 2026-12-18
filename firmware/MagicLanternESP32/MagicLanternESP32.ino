@@ -31,36 +31,31 @@ static const char *WIFI_STA_SSID     = "";           // optional home/hotspot SS
 static const char *WIFI_STA_PASS     = "";
 static const uint32_t OTA_TIMEOUT_MS = 15UL * 60UL * 1000UL;
 
-// --- ADC & Color thresholds ---
+// --- ADC & Giulia DNA Color thresholds ---
 static const int ADC_PIN                  = 34;
 static const uint32_t ADC_WINDOW_MS       = 200;   // non-blocking averaging window
 static const int CONFIRM_READINGS         = 2;     // consecutive windows to confirm mode
-static const uint32_t NO_COLOR_TIMEOUT_MS = 8000;  // 8s out-of-range -> smooth standby dim
-
-// Amount of white mixed into A-mode Green (0x00 = pure green, 0x4A = ~29% white mix, 0x65 = lighter)
-static const uint8_t A_MODE_WHITE_MIX     = 0x4A;
+static const uint32_t NO_COLOR_TIMEOUT_MS = 8000;  // 8s out-of-range -> standby dim
 
 struct ColorRange {
   uint32_t minMv, maxMv;
   uint8_t r, g, b;
 };
 
-static const ColorRange COLORS[] = {
-  {380, 470, 0xFF, 0x00, 0x00},                        // Red (D-mode)
-  {580, 670, 0xCD, 0xCD, 0xCD},                        // White (N-mode)
-  {720, 800, A_MODE_WHITE_MIX, 0xFF, A_MODE_WHITE_MIX} // Brighter Pastel Green (A-mode)
+// COLORS[2] (A-mode) defaults to Giulia warm lime-chartreuse (#96FF06) and can be fine-tuned via BLE
+static ColorRange COLORS[] = {
+  {380, 470, 0xFF, 0x00, 0x00},  // Red (D - Dynamic)
+  {580, 670, 0xCD, 0xCD, 0xCD},  // White (N - Natural)
+  {720, 800, 0x96, 0xFF, 0x06}   // Chartreuse / Lime Green (A - Advanced Efficiency)
 };
 static const int NUM_COLORS = (int)(sizeof(COLORS) / sizeof(COLORS[0]));
 static const int NO_COLOR   = -1;
 
-// --- Animation & Master-Slave BLE pacing ---
-static const uint32_t FRAME_INTERVAL_MS = 50;   // 20 Hz keeps master & slave strips in sync
-static const uint16_t CROSSFADE_MS      = 700;  // smooth color / brightness transition duration
-static const uint16_t WELCOME_DIP_MS    = 650;
-static const uint16_t WELCOME_CREST_MS  = 900;
-static const uint8_t  WELCOME_DIP_PCT   = 15;   // stays above slave turn-off threshold
-static const uint16_t CALL_STAGE_MS     = 550;
-static const uint8_t  CALL_DIP_PCT      = 18;
+// --- Pacing constants (well-spaced for MELK master -> slave RF sync) ---
+static const uint32_t MELK_CMD_GAP_MS      = 65;   // gap between speed & effect setup packets
+static const uint32_t CALL_PULSE_STEP_MS   = 480;  // slow, clean pulse pacing for wireless slaves
+static const uint8_t  CALL_PULSE_LOW_PCT   = 20;
+static const uint32_t COLOR_PREVIEW_MS     = 3500;
 
 static const uint32_t BLE_SCAN_DURATION_S  = 1;
 static const uint32_t BLE_SCAN_INTERVAL_MS = 3000;
@@ -74,7 +69,7 @@ static BLEAdvertisedDevice *volatile foundDevice = nullptr;
 static BLEClient *client = nullptr;
 static BLERemoteCharacteristic *ledChar = nullptr;
 static volatile bool melkConnected = false;
-static bool welcomeSweepDone = false;
+static bool welcomeDoneThisBoot = false;
 
 // --- Non-blocking ADC & Mode state ---
 static uint64_t adcSum = 0;
@@ -84,31 +79,56 @@ static uint32_t lastAdcWindowMs = 0;
 static int candidate = NO_COLOR;
 static int stableCount = 0;
 static int activeColorIdx = NO_COLOR;
-static int lastValidColorIdx = 1;  // fallback to White (index 1) if never stored
+static int lastValidColorIdx = 1;  // fallback to White (N) if never stored
 
 static uint32_t noColorStartMs = 0;
 static bool inNoColorFallback = false;
 
-// --- NVS Persistence state (wear-leveled) ---
+// --- NVS Persistence ---
 static Preferences prefs;
 static uint8_t savedNvsColorIdx = 1;
-static uint8_t savedNvsBrightness = 100;
-static uint32_t lastNvsStateCheckMs = 0;
+static uint32_t lastNvsSaveCheckMs = 0;
 
-// --- Phone BLE Server, Clock & Night Config ---
+// --- Phone BLE Server, Clock, Night & Welcome Animation Settings ---
 static BLECharacteristic *statusChar = nullptr;
 static volatile bool phoneConnected = false;
 static volatile bool needRestartAdv = false;
 static volatile uint32_t phoneDisconnectMs = 0;
 
 static bool timeSynced = false;
-static uint16_t cfgNightStartMin = 20 * 60;  // 20:00 (1200)
-static uint16_t cfgNightEndMin   = 6 * 60;   // 06:00 (360)
-static uint8_t  cfgReductionPct  = 30;       // -30% at night -> 70% brightness
-static uint8_t  cfgFlags         = FLAG_WELCOME_SWEEP | FLAG_AUTO_SUN;
+static uint16_t cfgNightStartMin    = 20 * 60;  // 20:00
+static uint16_t cfgNightEndMin      = 6 * 60;   // 06:00
+static uint8_t  cfgReductionPct     = 30;       // -30% at night -> 70% output
+static uint8_t  cfgFlags            = FLAG_WELCOME_SWEEP | FLAG_AUTO_SUN;
 static uint8_t  scheduledBrightness = 100;
 
-// Thread-safe pending BLE command buffers
+// Hardware addressable welcome animation parameters (stored in NVS)
+static uint8_t cfgWelcomeEffectId  = 0x01;  // MELK effect ID (0x01..0xE9 or 0x80..0x9C)
+static uint8_t cfgWelcomeGroup     = 0x03;  // 0x03 = Magic Lantern/OA, 0x06 = Symphony scene
+static uint8_t cfgWelcomeSpeed     = 75;    // 1..100%
+static uint8_t cfgWelcomeDurTenths = 30;    // 30 = 3.0 seconds
+
+// --- Non-blocking Hardware Welcome Sequencer ---
+enum WelcomePhase {
+  WELCOME_IDLE = 0,
+  WELCOME_SEND_SPEED,
+  WELCOME_SEND_EFFECT,
+  WELCOME_RUNNING_HW
+};
+
+static WelcomePhase welcomePhase = WELCOME_IDLE;
+static uint32_t welcomeStepMs = 0;
+
+// --- Non-blocking Incoming Call Pulse & Live Color Preview ---
+static uint8_t callStepsRemaining = 0;  // even = low dip, odd = 100% peak
+static uint32_t lastCallStepMs = 0;
+static uint32_t previewAModeUntilMs = 0;
+
+// --- Last static RGB frame tracker (prevents duplicate BLE writes) ---
+static bool forceStaticSend = true;
+static uint8_t lastSentR = 0, lastSentG = 0, lastSentB = 0;
+
+// --- Thread-safe pending BLE command buffers ---
 static volatile bool pendingTimeSync = false;
 static volatile uint8_t rxHour = 0, rxMin = 0, rxSec = 0;
 
@@ -122,27 +142,11 @@ static volatile bool rxOtaEnable = false;
 static volatile bool pendingCallPulse = false;
 static volatile uint8_t rxPulseCount = 0;
 
-// --- Unified Smooth Keyframe & Crossfade Engine ---
-struct PctStage {
-  uint8_t pct;
-  uint16_t durationMs;
-};
+static volatile bool pendingWelcomeCfg = false;
+static volatile uint8_t rxWelEffect = 1, rxWelGroup = 0x03, rxWelSpeed = 75, rxWelDur = 30, rxWelAction = 0;
 
-static const int MAX_STAGES = 12;
-static PctStage stageQueue[MAX_STAGES];
-static int stageHead = 0;
-static int stageTail = 0;
-static bool stageActive = false;
-
-static uint8_t curR = 0xCD, curG = 0xCD, curB = 0xCD;
-static uint8_t fromR = 0xCD, fromG = 0xCD, fromB = 0xCD;
-static uint8_t goalR = 0xCD, goalG = 0xCD, goalB = 0xCD;
-static uint32_t animStartMs = 0;
-static uint16_t animDurationMs = 0;
-
-static bool hasSentFrame = false;
-static uint8_t lastSentR = 0, lastSentG = 0, lastSentB = 0;
-static uint32_t lastFrameMs = 0;
+static volatile bool pendingAModeColor = false;
+static volatile uint8_t rxAR = 0x96, rxAG = 0xFF, rxAB = 0x06, rxAAction = 0;
 
 // --- OTA state ---
 static bool otaActive = false;
@@ -184,47 +188,38 @@ static uint8_t getEffectiveBrightnessPct() {
   return base;
 }
 
-static void clearStages() {
-  stageHead = 0;
-  stageTail = 0;
-  stageActive = false;
+// --- Low-level MELK 9-byte packet writers ---
+static void sendMelkRaw(const uint8_t pkt[9]) {
+  if (!melkConnected || !ledChar) return;
+  ledChar->writeValue((uint8_t *)pkt, 9, false);
 }
 
-static void pushStage(uint8_t pct, uint16_t durationMs) {
-  int nextTail = (stageTail + 1) % MAX_STAGES;
-  if (nextTail == stageHead) return;
-  stageQueue[stageTail] = { pct, durationMs };
-  stageTail = nextTail;
+static void sendMelkRgbPacket(uint8_t r, uint8_t g, uint8_t b) {
+  uint8_t pkt[9] = {0x7E, 0x07, 0x05, 0x03, r, g, b, 0x10, 0xEF};
+  sendMelkRaw(pkt);
+  lastSentR = r;
+  lastSentG = g;
+  lastSentB = b;
+  forceStaticSend = false;
 }
 
-static void beginTransitionTo(uint8_t r, uint8_t g, uint8_t b, uint16_t durationMs) {
-  fromR = curR;
-  fromG = curG;
-  fromB = curB;
-  goalR = r;
-  goalG = g;
-  goalB = b;
-  animStartMs = millis();
-  animDurationMs = durationMs;
+static void sendMelkSpeedPacket(uint8_t speedPct) {
+  uint8_t spd = (speedPct > 100U) ? 100U : speedPct;
+  uint8_t pkt[9] = {0x7E, 0x04, 0x02, spd, 0xFF, 0xFF, 0xFF, 0x00, 0xEF};
+  sendMelkRaw(pkt);
 }
 
-static bool popNextStage() {
-  if (stageHead == stageTail) {
-    stageActive = false;
-    return false;
-  }
-  PctStage st = stageQueue[stageHead];
-  stageHead = (stageHead + 1) % MAX_STAGES;
-  stageActive = true;
+static void sendMelkEffectPacket(uint8_t effectId, uint8_t groupByte) {
+  uint8_t pkt[9] = {0x7E, 0x05, 0x03, effectId, groupByte, 0xFF, 0xFF, 0x00, 0xEF};
+  sendMelkRaw(pkt);
+}
 
-  const ColorRange &c = getActiveBaseColor();
-  beginTransitionTo(
-    scaleChannel(c.r, st.pct),
-    scaleChannel(c.g, st.pct),
-    scaleChannel(c.b, st.pct),
-    st.durationMs
-  );
-  return true;
+static void triggerHardwareWelcomeAnimation() {
+  if (!melkConnected) return;
+  callStepsRemaining = 0;
+  previewAModeUntilMs = 0;
+  welcomePhase = WELCOME_SEND_SPEED;
+  welcomeStepMs = millis();
 }
 
 // --- BLE Callbacks ---
@@ -246,7 +241,10 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 
 class MelkClientCallbacks : public BLEClientCallbacks {
   void onConnect(BLEClient *) override {}
-  void onDisconnect(BLEClient *) override { melkConnected = false; }
+  void onDisconnect(BLEClient *) override {
+    melkConnected = false;
+    welcomePhase = WELCOME_IDLE;
+  }
 };
 
 class PhoneServerCallbacks : public BLEServerCallbacks {
@@ -295,9 +293,30 @@ class PhoneCmdCallbacks : public BLECharacteristicCallbacks {
         pendingOtaToggle = true;
         break;
 
-      case 0x04:  // [0x04, pulseCount (0 = cancel, 1..5 = pulses)]
+      case 0x04:  // [0x04, pulseCount (0..5)]
         rxPulseCount = (data[1] > 5) ? 5 : data[1];
         pendingCallPulse = true;
+        break;
+
+      case 0x05:  // [0x05, effectId, groupByte, speedPct, durTenths, action(0=preview,1=save+preview,2=save)]
+        if (len >= 6) {
+          rxWelEffect = data[1];
+          rxWelGroup  = data[2];
+          rxWelSpeed  = (data[3] < 1) ? 1 : ((data[3] > 100) ? 100 : data[3]);
+          rxWelDur    = (data[4] < 10) ? 10 : ((data[4] > 100) ? 100 : data[4]);
+          rxWelAction = data[5];
+          pendingWelcomeCfg = true;
+        }
+        break;
+
+      case 0x06:  // [0x06, r, g, b, action(0=preview, 1=save)]
+        if (len >= 5) {
+          rxAR      = data[1];
+          rxAG      = data[2];
+          rxAB      = data[3];
+          rxAAction = data[4];
+          pendingAModeColor = true;
+        }
         break;
     }
   }
@@ -334,7 +353,7 @@ static void getInternalTime(uint8_t &hOut, uint8_t &mOut) {
 static bool isNightTimeMinutes(uint16_t curMin, uint16_t startMin, uint16_t endMin) {
   if (startMin == endMin) return false;
   if (startMin > endMin) {
-    return (curMin >= startMin) || (curMin < endMin);  // e.g. 16:00 -> 07:15
+    return (curMin >= startMin) || (curMin < endMin);
   }
   return (curMin >= startMin) && (curMin < endMin);
 }
@@ -359,7 +378,8 @@ static void updateStatusCharacteristic(bool notifyPhone) {
   if (otaActive)     statusFlags |= 0x04;
   if (melkConnected) statusFlags |= 0x08;
 
-  uint8_t pkt[10] = {
+  // 17 bytes fits inside standard 20-byte BLE ATT payload without MTU negotiation
+  uint8_t pkt[17] = {
     (uint8_t)(timeSynced ? 1 : 0),
     h,
     m,
@@ -369,7 +389,14 @@ static void updateStatusCharacteristic(bool notifyPhone) {
     (uint8_t)(cfgNightEndMin & 0xFF),
     cfgReductionPct,
     statusFlags,
-    getEffectiveBrightnessPct()
+    getEffectiveBrightnessPct(),
+    cfgWelcomeEffectId,
+    cfgWelcomeGroup,
+    cfgWelcomeSpeed,
+    cfgWelcomeDurTenths,
+    COLORS[2].r,
+    COLORS[2].g,
+    COLORS[2].b
   };
   statusChar->setValue(pkt, sizeof(pkt));
   if (notifyPhone && phoneConnected) {
@@ -403,10 +430,10 @@ static void startOtaWiFi() {
     });
     ArduinoOTA.onEnd([]() { otaInProgress = false; });
     ArduinoOTA.onError([](ota_error_t) { otaInProgress = false; });
+    ArduinoOTA.begin();
     otaInitialized = true;
   }
 
-  ArduinoOTA.begin();
   otaActive = true;
   otaActivatedMs = millis();
   Serial.print("OTA AP active, IP: ");
@@ -422,7 +449,7 @@ static void stopOtaWiFi() {
   otaInProgress = false;
 }
 
-// --- MELK Connection & Welcome Sweep Trigger ---
+// --- MELK Connection ---
 static bool connectToMelk(BLEAdvertisedDevice *dev) {
   if (!client) {
     client = BLEDevice::createClient();
@@ -437,48 +464,19 @@ static bool connectToMelk(BLEAdvertisedDevice *dev) {
   }
 
   melkConnected = true;
-  hasSentFrame = false;
-  clearStages();
+  forceStaticSend = true;
+  welcomePhase = WELCOME_IDLE;
+  callStepsRemaining = 0;
 
-  if (!welcomeSweepDone) {
-    welcomeSweepDone = true;
-    // Start seamlessly from the color & brightness the MELK master module already restored on boot
-    const ColorRange &prevC = COLORS[savedNvsColorIdx < NUM_COLORS ? savedNvsColorIdx : 1];
-    curR = scaleChannel(prevC.r, savedNvsBrightness);
-    curG = scaleChannel(prevC.g, savedNvsBrightness);
-    curB = scaleChannel(prevC.b, savedNvsBrightness);
-    fromR = goalR = curR;
-    fromG = goalG = curG;
-    fromB = goalB = curB;
-    animDurationMs = 0;
-
+  if (!welcomeDoneThisBoot) {
+    welcomeDoneThisBoot = true;
     if (cfgFlags & FLAG_WELCOME_SWEEP) {
-      pushStage(WELCOME_DIP_PCT, WELCOME_DIP_MS);
-      pushStage(100, WELCOME_CREST_MS);
-      popNextStage();
+      triggerHardwareWelcomeAnimation();
     }
-  } else {
-    // Mid-drive reconnect: restore active target smoothly without repeating welcome sweep
-    const ColorRange &c = getActiveBaseColor();
-    uint8_t pct = getEffectiveBrightnessPct();
-    curR = goalR = scaleChannel(c.r, pct);
-    curG = goalG = scaleChannel(c.g, pct);
-    curB = goalB = scaleChannel(c.b, pct);
-    animDurationMs = 0;
   }
 
   updateStatusCharacteristic(true);
   return true;
-}
-
-static void sendMelkRgbPacket(uint8_t r, uint8_t g, uint8_t b) {
-  if (!melkConnected || !ledChar) return;
-  uint8_t pkt[9] = {0x7E, 0x07, 0x05, 0x03, r, g, b, 0x10, 0xEF};
-  ledChar->writeValue(pkt, sizeof(pkt), false);
-  lastSentR = r;
-  lastSentG = g;
-  lastSentB = b;
-  hasSentFrame = true;
 }
 
 // --- Non-blocking ADC Sampler ---
@@ -517,82 +515,99 @@ static void sampleAdcNonBlocking(uint32_t nowMs) {
   }
 }
 
-// --- Animation Renderer (20 Hz smoothstep) ---
-static void updateLightingAnimation(uint32_t nowMs) {
+// --- Clean Non-Glitchy Lighting Controller ---
+static void updateLightingController(uint32_t nowMs) {
   if (!melkConnected) return;
-  if (nowMs - lastFrameMs < FRAME_INTERVAL_MS) return;
-  lastFrameMs = nowMs;
 
-  // Step active transition
-  if (animDurationMs > 0) {
-    uint32_t elapsed = nowMs - animStartMs;
-    if (elapsed >= animDurationMs) {
-      curR = goalR;
-      curG = goalG;
-      curB = goalB;
-      animDurationMs = 0;
+  // 1. Hardware Addressable Welcome Sequencer
+  if (welcomePhase != WELCOME_IDLE) {
+    if (welcomePhase == WELCOME_SEND_SPEED) {
+      sendMelkSpeedPacket(cfgWelcomeSpeed);
+      welcomePhase = WELCOME_SEND_EFFECT;
+      welcomeStepMs = nowMs;
+      return;
+    }
+    if (welcomePhase == WELCOME_SEND_EFFECT) {
+      if (nowMs - welcomeStepMs >= MELK_CMD_GAP_MS) {
+        sendMelkEffectPacket(cfgWelcomeEffectId, cfgWelcomeGroup);
+        welcomePhase = WELCOME_RUNNING_HW;
+        welcomeStepMs = nowMs;
+      }
+      return;
+    }
+    if (welcomePhase == WELCOME_RUNNING_HW) {
+      uint32_t durMs = (uint32_t)cfgWelcomeDurTenths * 100UL;
+      if (nowMs - welcomeStepMs >= durMs) {
+        welcomePhase = WELCOME_IDLE;
+        forceStaticSend = true;  // exit hardware effect into active static DNA color
+      } else {
+        return;  // keep BLE quiet while MELK runs its internal addressable animation
+      }
+    }
+  }
+
+  // 2. Slow, Slave-Safe Incoming Call Double Pulse (1 packet every 480 ms)
+  if (callStepsRemaining > 0) {
+    if (nowMs - lastCallStepMs >= CALL_PULSE_STEP_MS) {
+      lastCallStepMs = nowMs;
+      const ColorRange &c = getActiveBaseColor();
+      bool isLowStep = ((callStepsRemaining % 2U) == 0U);
+      uint8_t pct = isLowStep ? CALL_PULSE_LOW_PCT : 100U;
+      sendMelkRgbPacket(scaleChannel(c.r, pct), scaleChannel(c.g, pct), scaleChannel(c.b, pct));
+      callStepsRemaining--;
+      if (callStepsRemaining == 0) {
+        forceStaticSend = true;
+      }
+    }
+    return;
+  }
+  if (forceStaticSend && lastCallStepMs != 0 && (nowMs - lastCallStepMs < CALL_PULSE_STEP_MS)) {
+    return;  // let the final call pulse hold for 480 ms before settling
+  }
+  lastCallStepMs = 0;
+
+  // 3. Temporary A-Mode Live Preview (allows tuning Green while parked in N or D)
+  const ColorRange *targetColor = &getActiveBaseColor();
+  if (previewAModeUntilMs != 0) {
+    if ((int32_t)(previewAModeUntilMs - nowMs) > 0) {
+      targetColor = &COLORS[2];
     } else {
-      float t = (float)elapsed / (float)animDurationMs;
-      float s = t * t * (3.0f - 2.0f * t);  // smoothstep easing
-      curR = (uint8_t)((float)fromR + ((float)goalR - (float)fromR) * s + 0.5f);
-      curG = (uint8_t)((float)fromG + ((float)goalG - (float)fromG) * s + 0.5f);
-      curB = (uint8_t)((float)fromB + ((float)goalB - (float)fromB) * s + 0.5f);
+      previewAModeUntilMs = 0;
+      forceStaticSend = true;
     }
   }
 
-  // Advance queued stages (Welcome Sweep or Incoming Call Pulse)
-  if (stageActive && animDurationMs == 0) {
-    popNextStage();
-  }
+  // 4. Instant, Single-Packet Static RGB Output (zero packet spam, zero slave desync)
+  uint8_t pct = getEffectiveBrightnessPct();
+  uint8_t wantR = scaleChannel(targetColor->r, pct);
+  uint8_t wantG = scaleChannel(targetColor->g, pct);
+  uint8_t wantB = scaleChannel(targetColor->b, pct);
 
-  // When no special sequence is running, track the normal target RGB with smooth crossfading
-  if (!stageActive) {
-    const ColorRange &c = getActiveBaseColor();
-    uint8_t pct = getEffectiveBrightnessPct();
-    uint8_t wantR = scaleChannel(c.r, pct);
-    uint8_t wantG = scaleChannel(c.g, pct);
-    uint8_t wantB = scaleChannel(c.b, pct);
-
-    if (wantR != goalR || wantG != goalG || wantB != goalB) {
-      beginTransitionTo(wantR, wantG, wantB, CROSSFADE_MS);
-    } else if (animDurationMs == 0) {
-      curR = wantR;
-      curG = wantG;
-      curB = wantB;
-    }
-  }
-
-  if (!hasSentFrame || curR != lastSentR || curG != lastSentG || curB != lastSentB) {
-    sendMelkRgbPacket(curR, curG, curB);
+  if (forceStaticSend || wantR != lastSentR || wantG != lastSentG || wantB != lastSentB) {
+    sendMelkRgbPacket(wantR, wantG, wantB);
   }
 }
 
-// --- Persist last active color & brightness to NVS (throttled to protect Flash) ---
-static void persistLastStateIfNeeded(uint32_t nowMs) {
-  if (nowMs - lastNvsStateCheckMs < 5000) return;
-  lastNvsStateCheckMs = nowMs;
+static void persistLastColorIfNeeded(uint32_t nowMs) {
+  if (nowMs - lastNvsSaveCheckMs < 5000) return;
+  lastNvsSaveCheckMs = nowMs;
 
-  uint8_t colToSave = (uint8_t)((lastValidColorIdx >= 0 && lastValidColorIdx < NUM_COLORS)
-                                  ? lastValidColorIdx : 1);
-  uint8_t brToSave = getEffectiveBrightnessPct();
-
-  if (colToSave != savedNvsColorIdx) {
-    savedNvsColorIdx = colToSave;
+  uint8_t col = (uint8_t)((lastValidColorIdx >= 0 && lastValidColorIdx < NUM_COLORS)
+                            ? lastValidColorIdx : 1);
+  if (col != savedNvsColorIdx) {
+    savedNvsColorIdx = col;
     prefs.putUChar("lastCol", savedNvsColorIdx);
-  }
-  if (brToSave != savedNvsBrightness) {
-    savedNvsBrightness = brToSave;
-    prefs.putUChar("lastBr", savedNvsBrightness);
   }
 }
 
 static void processPhoneCommands() {
-  bool changed = false;
+  bool notify = false;
 
   if (pendingTimeSync) {
     pendingTimeSync = false;
     setInternalClock(rxHour, rxMin, rxSec);
-    changed = true;
+    scheduledBrightness = computeScheduledBrightness();
+    notify = true;
   }
 
   if (pendingConfigSave) {
@@ -605,31 +620,70 @@ static void processPhoneCommands() {
     prefs.putUShort("nEndM",   cfgNightEndMin);
     prefs.putUChar("nRed",     cfgReductionPct);
     prefs.putUChar("flags",    cfgFlags);
-    changed = true;
+    scheduledBrightness = computeScheduledBrightness();
+    notify = true;
   }
 
   if (pendingOtaToggle) {
     pendingOtaToggle = false;
     if (rxOtaEnable) startOtaWiFi();
     else stopOtaWiFi();
-    changed = true;
+    notify = true;
   }
 
   if (pendingCallPulse) {
     pendingCallPulse = false;
-    uint8_t count = rxPulseCount;
-    clearStages();
-    if (count > 0 && melkConnected) {
-      for (uint8_t i = 0; i < count; i++) {
-        pushStage(CALL_DIP_PCT, CALL_STAGE_MS);
-        pushStage(100, CALL_STAGE_MS);
-      }
-      popNextStage();
+    uint8_t pulses = rxPulseCount;
+    if (pulses > 0 && melkConnected && welcomePhase == WELCOME_IDLE) {
+      callStepsRemaining = (uint8_t)(pulses * 2U);
+      lastCallStepMs = millis() - CALL_PULSE_STEP_MS;
+    } else if (pulses == 0) {
+      callStepsRemaining = 0;
+      forceStaticSend = true;
     }
   }
 
-  if (changed) {
-    scheduledBrightness = computeScheduledBrightness();
+  if (pendingWelcomeCfg) {
+    pendingWelcomeCfg = false;
+    cfgWelcomeEffectId  = rxWelEffect;
+    cfgWelcomeGroup     = rxWelGroup;
+    cfgWelcomeSpeed     = rxWelSpeed;
+    cfgWelcomeDurTenths = rxWelDur;
+    uint8_t act = rxWelAction;
+
+    if (act == 1 || act == 2) {
+      prefs.putUChar("wEff", cfgWelcomeEffectId);
+      prefs.putUChar("wGrp", cfgWelcomeGroup);
+      prefs.putUChar("wSpd", cfgWelcomeSpeed);
+      prefs.putUChar("wDur", cfgWelcomeDurTenths);
+      notify = true;
+    }
+    if (act == 0 || act == 1) {
+      triggerHardwareWelcomeAnimation();
+    }
+  }
+
+  if (pendingAModeColor) {
+    pendingAModeColor = false;
+    COLORS[2].r = rxAR;
+    COLORS[2].g = rxAG;
+    COLORS[2].b = rxAB;
+    uint8_t act = rxAAction;
+
+    if (act == 1) {
+      prefs.putUChar("aModeR", COLORS[2].r);
+      prefs.putUChar("aModeG", COLORS[2].g);
+      prefs.putUChar("aModeB", COLORS[2].b);
+      notify = true;
+    }
+    if (activeColorIdx != 2) {
+      previewAModeUntilMs = millis() + COLOR_PREVIEW_MS;
+    }
+    welcomePhase = WELCOME_IDLE;
+    forceStaticSend = true;
+  }
+
+  if (notify) {
     updateStatusCharacteristic(true);
   }
 }
@@ -641,16 +695,23 @@ void setup() {
   analogSetPinAttenuation(ADC_PIN, ADC_11db);
 
   prefs.begin("autoled", false);
-  cfgNightStartMin   = prefs.getUShort("nStartM", 20 * 60);
-  cfgNightEndMin     = prefs.getUShort("nEndM",   6 * 60);
-  cfgReductionPct    = prefs.getUChar("nRed",     30);
-  cfgFlags           = prefs.getUChar("flags",    FLAG_WELCOME_SWEEP | FLAG_AUTO_SUN);
-  savedNvsColorIdx   = prefs.getUChar("lastCol",  1);
-  savedNvsBrightness = prefs.getUChar("lastBr",   100);
+  cfgNightStartMin    = prefs.getUShort("nStartM", 20 * 60);
+  cfgNightEndMin      = prefs.getUShort("nEndM",   6 * 60);
+  cfgReductionPct     = prefs.getUChar("nRed",     30);
+  cfgFlags            = prefs.getUChar("flags",    FLAG_WELCOME_SWEEP | FLAG_AUTO_SUN);
+  savedNvsColorIdx    = prefs.getUChar("lastCol",  1);
+  cfgWelcomeEffectId  = prefs.getUChar("wEff",     0x01);
+  cfgWelcomeGroup     = prefs.getUChar("wGrp",     0x03);
+  cfgWelcomeSpeed     = prefs.getUChar("wSpd",     75);
+  cfgWelcomeDurTenths = prefs.getUChar("wDur",     30);
+  COLORS[2].r         = prefs.getUChar("aModeR",   0x96);
+  COLORS[2].g         = prefs.getUChar("aModeG",   0xFF);
+  COLORS[2].b         = prefs.getUChar("aModeB",   0x06);
+
   if (savedNvsColorIdx >= NUM_COLORS) savedNvsColorIdx = 1;
   lastValidColorIdx = savedNvsColorIdx;
 
-  // Quick 60 ms boot ADC sample so active mode is already known when MELK connects
+  // Quick 60 ms boot ADC sample so active DNA mode is ready before MELK connects
   uint64_t bootSum = 0;
   uint32_t bootCnt = 0;
   uint32_t bootStart = millis();
@@ -756,8 +817,8 @@ void loop() {
     return;
   }
 
-  updateLightingAnimation(nowMs);
-  persistLastStateIfNeeded(nowMs);
+  updateLightingController(nowMs);
+  persistLastColorIfNeeded(nowMs);
 
   delay(1);
 }

@@ -35,6 +35,23 @@ class MainActivity : Activity() {
     private lateinit var tvReductionLabel: TextView
     private lateinit var sbReduction: SeekBar
     private lateinit var swWelcomeSweep: Switch
+
+    // Welcome Addressable Animation UI
+    private lateinit var rbGroup03: RadioButton
+    private lateinit var rbGroup06: RadioButton
+    private lateinit var etEffectId: EditText
+    private lateinit var tvWelcomeSpeed: TextView
+    private lateinit var sbWelcomeSpeed: SeekBar
+    private lateinit var tvWelcomeDur: TextView
+    private lateinit var sbWelcomeDur: SeekBar
+
+    // A-Mode Green Fine-Tuner UI
+    private lateinit var viewColorPreview: View
+    private lateinit var tvAModeHex: TextView
+    private lateinit var sbARed: SeekBar
+    private lateinit var sbAGreen: SeekBar
+    private lateinit var sbABlue: SeekBar
+
     private lateinit var swCallPulse: Switch
     private lateinit var btnOta: Button
     private lateinit var tvOtaInfo: TextView
@@ -55,6 +72,18 @@ class MainActivity : Activity() {
                 etManualStart.setText(formatMin(st.nightStartMin))
                 etManualEnd.setText(formatMin(st.nightEndMin))
             }
+
+            etEffectId.setText(st.welcomeEffectId.toString())
+            if (st.welcomeGroup == 0x06) rbGroup06.isChecked = true else rbGroup03.isChecked = true
+            sbWelcomeSpeed.progress = st.welcomeSpeed.coerceIn(1, 100)
+            tvWelcomeSpeed.text = "Animation Speed: ${sbWelcomeSpeed.progress}%"
+            sbWelcomeDur.progress = st.welcomeDurTenths.coerceIn(15, 80)
+            tvWelcomeDur.text = String.format("Welcome Duration: %.1f s", sbWelcomeDur.progress / 10.0)
+
+            sbARed.progress = st.aModeR
+            sbAGreen.progress = st.aModeG
+            sbABlue.progress = st.aModeB
+            updateAModeSwatch()
             refreshSunModeVisibility()
         }
         if (!st.connected) {
@@ -131,6 +160,24 @@ class MainActivity : Activity() {
         if (auto) updateSunPreviewText()
     }
 
+    private fun updateAModeSwatch() {
+        val r = sbARed.progress
+        val g = sbAGreen.progress
+        val b = sbABlue.progress
+        viewColorPreview.setBackgroundColor(Color.rgb(r, g, b))
+        tvAModeHex.text = String.format("A-Mode RGB: R=%d, G=%d, B=%d (#%02X%02X%02X)", r, g, b, r, g, b)
+    }
+
+    private fun selectedWelcomeGroup(): Int = if (rbGroup06.isChecked) 0x06 else 0x03
+
+    private fun pushWelcomeCommand(action: Int) {
+        val id = (etEffectId.text.toString().toIntOrNull() ?: 1).coerceIn(0, 255)
+        etEffectId.setText(id.toString())
+        val spd = sbWelcomeSpeed.progress.coerceIn(1, 100)
+        val dur = sbWelcomeDur.progress.coerceIn(15, 80)
+        service?.sendWelcomeAnimConfig(id, selectedWelcomeGroup(), spd, dur, action)
+    }
+
     private fun buildUi() {
         val prefs = getSharedPreferences(BleSyncService.PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -143,7 +190,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "AutoLED Sync"
+            text = "AutoLED Sync v2.0"
             textSize = 24f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -168,7 +215,7 @@ class MainActivity : Activity() {
         root.addView(btnSyncNow)
 
         // --- Section 1: Night Dimming & Sunrise/Sunset ---
-        root.addView(sectionHeader("Night Dimming & Welcome Sweep"))
+        root.addView(sectionHeader("Night Dimming Schedule"))
 
         swAutoSun = Switch(this).apply {
             text = "Automatic Sunrise & Sunset"
@@ -274,15 +321,15 @@ class MainActivity : Activity() {
         root.addView(sbReduction)
 
         swWelcomeSweep = Switch(this).apply {
-            text = "Ignition Welcome Sweep"
+            text = "Play Addressable Welcome Animation on Ignition"
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(BleSyncService.KEY_WELCOME, true)
             setPadding(0, 16, 0, 16)
         }
         root.addView(swWelcomeSweep)
 
-        val btnSaveLighting = Button(this).apply {
-            text = "Save Lighting Settings to ESP32"
+        val btnSaveSchedule = Button(this).apply {
+            text = "Save Schedule & Welcome Toggle"
             setOnClickListener {
                 val auto = swAutoSun.isChecked
                 val startMin: Int
@@ -318,11 +365,223 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Saved to ESP32 flash", Toast.LENGTH_SHORT).show()
             }
         }
-        root.addView(btnSaveLighting)
+        root.addView(btnSaveSchedule)
 
-        refreshSunModeVisibility()
+        // --- Section 2: Addressable Welcome Animation Explorer ---
+        root.addView(sectionHeader("Welcome Addressable Animation"))
 
-        // --- Section 2: Silent Incoming Call Pulse ---
+        val rgGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            setPadding(0, 8, 0, 8)
+        }
+        rbGroup03 = RadioButton(this).apply {
+            text = "Group 0x03 (MELK/OA)"
+            setTextColor(Color.LTGRAY)
+            isChecked = true
+        }
+        rbGroup06 = RadioButton(this).apply {
+            text = "Group 0x06 (Symphony)"
+            setTextColor(Color.LTGRAY)
+        }
+        rgGroup.addView(rbGroup03)
+        rgGroup.addView(rbGroup06)
+        root.addView(rgGroup)
+
+        val rowEffectStepper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 4, 0, 8)
+        }
+        val btnPrevEff = Button(this).apply {
+            text = "< Prev"
+            setOnClickListener {
+                val cur = etEffectId.text.toString().toIntOrNull() ?: 1
+                val next = if (cur <= 0) 255 else cur - 1
+                etEffectId.setText(next.toString())
+                pushWelcomeCommand(0)
+            }
+        }
+        val lblEff = TextView(this).apply {
+            text = "  Effect ID: "
+            setTextColor(Color.LTGRAY)
+        }
+        etEffectId = EditText(this).apply {
+            setText("1")
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(150, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val btnNextEff = Button(this).apply {
+            text = "Next >"
+            setOnClickListener {
+                val cur = etEffectId.text.toString().toIntOrNull() ?: 1
+                val next = if (cur >= 255) 0 else cur + 1
+                etEffectId.setText(next.toString())
+                pushWelcomeCommand(0)
+            }
+        }
+        rowEffectStepper.addView(btnPrevEff)
+        rowEffectStepper.addView(lblEff)
+        rowEffectStepper.addView(etEffectId)
+        rowEffectStepper.addView(btnNextEff)
+        root.addView(rowEffectStepper)
+
+        val rowPresets = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 8)
+        }
+        listOf(1, 7, 25, 128).forEach { presetId ->
+            val btnPreset = Button(this).apply {
+                text = "ID $presetId"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    etEffectId.setText(presetId.toString())
+                    pushWelcomeCommand(0)
+                }
+            }
+            rowPresets.addView(btnPreset)
+        }
+        root.addView(rowPresets)
+
+        tvWelcomeSpeed = TextView(this).apply {
+            text = "Animation Speed: 75%"
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 6, 0, 4)
+        }
+        root.addView(tvWelcomeSpeed)
+
+        sbWelcomeSpeed = SeekBar(this).apply {
+            max = 100
+            progress = 75
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p.coerceAtLeast(1)
+                    tvWelcomeSpeed.text = "Animation Speed: $v%"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(sbWelcomeSpeed)
+
+        tvWelcomeDur = TextView(this).apply {
+            text = "Welcome Duration: 3.0 s"
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 6, 0, 4)
+        }
+        root.addView(tvWelcomeDur)
+
+        sbWelcomeDur = SeekBar(this).apply {
+            max = 80
+            progress = 30
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p.coerceAtLeast(15)
+                    tvWelcomeDur.text = String.format("Welcome Duration: %.1f s", v / 10.0)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        root.addView(sbWelcomeDur)
+
+        val rowWelActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8, 0, 8)
+        }
+        val btnPreviewWel = Button(this).apply {
+            text = "Preview"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { pushWelcomeCommand(0) }
+        }
+        val btnSaveWel = Button(this).apply {
+            text = "Save Welcome Effect"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                pushWelcomeCommand(1)
+                Toast.makeText(this@MainActivity, "Welcome animation saved", Toast.LENGTH_SHORT).show()
+            }
+        }
+        rowWelActions.addView(btnPreviewWel)
+        rowWelActions.addView(btnSaveWel)
+        root.addView(rowWelActions)
+
+        // --- Section 3: Giulia A-Mode Lime-Chartreuse Color Tuner ---
+        root.addView(sectionHeader("Giulia A-Mode Green Color"))
+
+        viewColorPreview = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 64).apply {
+                topMargin = 12
+                bottomMargin = 8
+            }
+        }
+        root.addView(viewColorPreview)
+
+        tvAModeHex = TextView(this).apply {
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 4, 0, 8)
+        }
+        root.addView(tvAModeHex)
+
+        val rgbListener = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                updateAModeSwatch()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        }
+
+        val lblR = TextView(this).apply { text = "Red Mix (Warm Lime / Yellow):"; setTextColor(Color.LTGRAY) }
+        sbARed = SeekBar(this).apply { max = 255; progress = 0x96; setOnSeekBarChangeListener(rgbListener) }
+        val lblG = TextView(this).apply { text = "Green:"; setTextColor(Color.LTGRAY) }
+        sbAGreen = SeekBar(this).apply { max = 255; progress = 0xFF; setOnSeekBarChangeListener(rgbListener) }
+        val lblB = TextView(this).apply { text = "Blue (keep low to avoid mint):"; setTextColor(Color.LTGRAY) }
+        sbABlue = SeekBar(this).apply { max = 255; progress = 0x06; setOnSeekBarChangeListener(rgbListener) }
+
+        root.addView(lblR)
+        root.addView(sbARed)
+        root.addView(lblG)
+        root.addView(sbAGreen)
+        root.addView(lblB)
+        root.addView(sbABlue)
+
+        val rowAColorBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 10, 0, 8)
+        }
+        val btnResetLime = Button(this).apply {
+            text = "Giulia Lime"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                sbARed.progress = 0x96
+                sbAGreen.progress = 0xFF
+                sbABlue.progress = 0x06
+                updateAModeSwatch()
+                service?.sendAModeColor(0x96, 0xFF, 0x06, false)
+            }
+        }
+        val btnPreviewA = Button(this).apply {
+            text = "Preview"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                service?.sendAModeColor(sbARed.progress, sbAGreen.progress, sbABlue.progress, false)
+            }
+        }
+        val btnSaveA = Button(this).apply {
+            text = "Save Color"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                service?.sendAModeColor(sbARed.progress, sbAGreen.progress, sbABlue.progress, true)
+                Toast.makeText(this@MainActivity, "A-Mode color saved to ESP32", Toast.LENGTH_SHORT).show()
+            }
+        }
+        rowAColorBtns.addView(btnResetLime)
+        rowAColorBtns.addView(btnPreviewA)
+        rowAColorBtns.addView(btnSaveA)
+        root.addView(rowAColorBtns)
+
+        // --- Section 4: Silent Incoming Call Pulse ---
         root.addView(sectionHeader("Incoming Call Alert"))
 
         swCallPulse = Switch(this).apply {
@@ -343,13 +602,11 @@ class MainActivity : Activity() {
 
         val btnTestPulse = Button(this).apply {
             text = "Test Incoming Call Pulse"
-            setOnClickListener {
-                service?.triggerCallPulse(2)
-            }
+            setOnClickListener { service?.triggerCallPulse(2) }
         }
         root.addView(btnTestPulse)
 
-        // --- Section 3: OTA Firmware Update ---
+        // --- Section 5: OTA Firmware Update ---
         root.addView(sectionHeader("OTA Wireless Firmware Update"))
 
         tvOtaInfo = TextView(this).apply {
@@ -378,6 +635,9 @@ class MainActivity : Activity() {
             setOnClickListener { service?.resetPairingAndScan() }
         }
         root.addView(btnReset)
+
+        updateAModeSwatch()
+        refreshSunModeVisibility()
 
         scroll.addView(root)
         setContentView(scroll)
