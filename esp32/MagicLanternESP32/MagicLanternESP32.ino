@@ -381,7 +381,7 @@ static void updateStatusCharacteristic(bool notifyPhone) {
 static void startOtaWiFi() {
   if (otaActive) return;
 
-  if (WIFI_STA_SSID[0] != ' ') {
+  if (WIFI_STA_SSID[0] != '\0') {
     WiFi.mode(WIFI_AP_STA);
     WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
   } else {
@@ -391,7 +391,7 @@ static void startOtaWiFi() {
 
   if (!otaInitialized) {
     ArduinoOTA.setHostname(OTA_HOSTNAME);
-    if (OTA_PASSWORD[0] != ' ') {
+    if (OTA_PASSWORD[0] != '\0') {
       ArduinoOTA.setPassword(OTA_PASSWORD);
     }
     ArduinoOTA.onStart([]() {
@@ -415,7 +415,6 @@ static void startOtaWiFi() {
 
 static void stopOtaWiFi() {
   if (!otaActive) return;
-  ArduinoOTA.end();
   WiFi.softAPdisconnect(true);
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
