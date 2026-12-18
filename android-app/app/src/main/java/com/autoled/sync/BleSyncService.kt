@@ -585,7 +585,7 @@ class BleSyncService : Service() {
 
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUTO_SUN, autoSun)
-            .putBoolean(KEY_WELCOME, welcome)
+            .putBoolean(KEY_WELCOME, welcomeSweep)
             .putInt(KEY_REDUCTION, r)
             .apply()
 
