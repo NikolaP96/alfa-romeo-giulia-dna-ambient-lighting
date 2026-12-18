@@ -1,3 +1,4 @@
+@file:Suppress("DEPRECATION")
 package com.autoled.sync
 
 import android.Manifest
@@ -138,7 +139,6 @@ class BleSyncService : Service() {
     // Call-state listener state
     private var callListenerRegistered = false
     private var api31Callback: Any? = null
-    @Suppress("DEPRECATION")
     private var legacyCallListener: PhoneStateListener? = null
     private var lastCallPulseMs = 0L
 
@@ -207,7 +207,6 @@ class BleSyncService : Service() {
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
-            @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
             .setContentTitle("AutoLED Sync")
@@ -243,14 +242,11 @@ class BleSyncService : Service() {
                 }
                 api31Callback = cb
             } else {
-                @Suppress("DEPRECATION")
                 val listener = object : PhoneStateListener() {
-                    @Deprecated("Deprecated in API 31")
                     override fun onCallStateChanged(state: Int, phoneNumber: String?) {
                         handleCallStateChanged(state)
                     }
                 }
-                @Suppress("DEPRECATION")
                 tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
                 legacyCallListener = listener
             }
@@ -265,7 +261,6 @@ class BleSyncService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 api31Callback?.let { Api31TelephonyHelper.unregister(tm, it) }
             } else {
-                @Suppress("DEPRECATION")
                 legacyCallListener?.let { tm?.listen(it, PhoneStateListener.LISTEN_NONE) }
             }
         } catch (_: Exception) {}
@@ -447,11 +442,8 @@ class BleSyncService : Service() {
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             completeGattOp()
         }
-
-        @Deprecated("Deprecated in API 33")
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                @Suppress("DEPRECATION")
                 parseStatusBytes(characteristic.value)
             }
             completeGattOp()
@@ -463,10 +455,7 @@ class BleSyncService : Service() {
             }
             completeGattOp()
         }
-
-        @Deprecated("Deprecated in API 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            @Suppress("DEPRECATION")
             parseStatusBytes(characteristic.value)
         }
 
@@ -482,12 +471,9 @@ class BleSyncService : Service() {
             g.setCharacteristicNotification(ch, true)
             val desc = ch.getDescriptor(CCCD_UUID) ?: return@enqueueGattOp false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                @Suppress("DEPRECATION")
                 g.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
             } else {
-                @Suppress("DEPRECATION")
                 desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
                 g.writeDescriptor(desc)
             }
         }
@@ -497,7 +483,6 @@ class BleSyncService : Service() {
         enqueueGattOp {
             val g = gatt ?: return@enqueueGattOp false
             val ch = statusChar ?: return@enqueueGattOp false
-            @Suppress("DEPRECATION")
             g.readCharacteristic(ch)
         }
     }
@@ -509,11 +494,8 @@ class BleSyncService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 g.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
             } else {
-                @Suppress("DEPRECATION")
                 ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                @Suppress("DEPRECATION")
                 ch.value = bytes
-                @Suppress("DEPRECATION")
                 g.writeCharacteristic(ch)
             }
         }
@@ -620,7 +602,7 @@ class BleSyncService : Service() {
     }
 
     fun setOtaMode(enable: Boolean) {
-        writeCommand(byteArrayOf(0x03, if (enable) 1 else 0), readStatusAfter = true)
+        writeCommand(byteArrayOf(0x03.toByte(), (if (enable) 1 else 0).toByte()), readStatusAfter = true)
     }
 
     fun triggerCallPulse(pulses: Int = 2) {

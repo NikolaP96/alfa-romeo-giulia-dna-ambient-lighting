@@ -45,7 +45,7 @@ jobs:
           curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o /tmp/gradle.zip
           rm -rf /tmp/gradle-8.7
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.7/bin/gradle -p android-app assembleDebug --no-daemon --stacktrace
+          /tmp/gradle-8.7/bin/gradle -p android-app assembleDebug --no-daemon
           cp android-app/app/build/outputs/apk/debug/app-debug.apk ./AutoLED-Sync.apk
           ls -lh ./AutoLED-Sync.apk
 
